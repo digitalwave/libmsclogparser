@@ -1,3 +1,39 @@
+Unreleased
+----------
+  * INCOMPATIBLE: " ModSecurity:" counts only right after the prefix
+    of the server, at the beginning of the line (it was found
+    anywhere, so a text of the client in a message of the server, eg.
+    a path or a Referer, was read as a rule hit): if there is a
+    syslog header, a container timestamp or a blank before the
+    prefix, skip it before calling parse(), otherwise
+    entry_is_modsecline is 0
+  * INCOMPATIBLE: an Apache line that names another module than
+    security2 or security3 as [module:level], eg. [php:notice],
+    isn't a ModSecurity line; an ErrorLogFormat has to write the
+    module as [%m:%l] ([%m] [%l] isn't recognised), and nothing
+    without brackets before the message, except %F and %E (see
+    README)
+  * parse() adds a warning if there is a " ModSecurity:" in the line,
+    but it isn't accepted (it isn't right after the prefix, or the
+    line names another Apache module), entry_is_broken stays 0; there
+    is no warning if it's before the 90th byte (Nginx: the 30th)
+  * Fix: Apache lines with " ModSecurity:" before the 90th byte are
+    found, if they name security2 or security3 and have a [client]
+    or [remote]
+  * Fix: an IPv6 address in brackets (%{b}a of ErrorLogFormat) in
+    [client] or [remote] isn't cut at its "]"
+  * Fix: the date of an Apache line is read without microseconds too;
+    if the line doesn't start with a date, it has another format, or
+    the date is impossible (eg. Feb 30), log_date_iso is empty,
+    log_date_timestamp is 0, and there is a warning (it was a wrong
+    date, eg. 1900-01-00 00:00:00)
+  * Fix: the date of an Apache line doesn't depend on the locale of
+    the process
+  * Fix: if an Apache line names security2 or security3, log_client is
+    the first [client] of the prefix, or the first [remote] if there
+    is no [client] (it was the first one after the 65th byte): with a
+    short prefix it has the port now
+
 v3.0.0 - 2026-11-22
 -------------------
   * parse() doesn't modify the line: it parses a copy in the new

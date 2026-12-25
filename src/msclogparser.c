@@ -53,6 +53,8 @@ modsecurity@digitalwave.hu
 #define __USE_XOPEN
 #define _GNU_SOURCE
 #include <time.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 
 #include "msclogparser.h"
 
@@ -102,6 +104,7 @@ void read_msclog_err(msclogpool *pool, msclogerr *err) {
 static char mscl_emptystr[1] = "";
 
 static void set_error(logdata *l, const char *errmsg, size_t pos0, size_t pos1);
+static void set_warning(logdata *l, const char *errmsg, size_t pos0, size_t pos1);
 
 // the length of the UTF-8 character starting with c
 static size_t utf8_char_len(unsigned char c) {
@@ -248,33 +251,97 @@ static void copy_str_from_line(logdata *l, const char *line, char **dest, size_t
     return;
 }
 
+// 1 if line starts with the layout, where '0' stands for any digit, '_' for a
+// digit or a blank, and 'a' for any letter; it doesn't read after the '\0' of
+// line
+static int has_layout(const char *line, const char *layout) {
+    for (; *layout != '\0'; line++, layout++) {
+        if (*layout == '_' && *line == ' ') {
+            continue;
+        }
+        if (*layout == '0' || *layout == '_' ? (*line < '0' || *line > '9')
+            : *layout == 'a' ? !((*line >= 'a' && *line <= 'z') || (*line >= 'A' && *line <= 'Z'))
+            : *line != *layout) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// the value of the n digits at s, a blank is 0
+static int digits_value(const char *s, size_t n) {
+    int value = 0;
+    for (size_t i = 0; i < n; i++) {
+        value = value * 10 + (s[i] == ' ' ? 0 : s[i] - '0');
+    }
+    return value;
+}
+
+// the index of the name of 3 letters at s in names, or -1
+static int name_index(const char *s, const char *names) {
+    for (int i = 0; names[i*3] != '\0'; i++) {
+        if (memcmp(s, names + i*3, 3) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static int parse_date_apache(const char * line, logdata *l) {
+    static const char mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
 
-    // check if the date and time field boundaries are right
+    // check if the date and time field boundaries are right: with microseconds
+    // (the default of Apache), or without them (%t of ErrorLogFormat)
     // [Thu Sep 22 14:51:12.636955 2022]
+    // [Thu Sep 22 14:51:12 2022]
     // 0         0         0         0 2
-    struct tm tm;
-    char datetime[32] = {0};
-    char year[5] = {0};
-    char millisec[8] = {0};
-
-    strncpy(year, line+28, 4);
-    strncpy(millisec, line+20, 7);
-
-    strncpy(datetime, line+1, 19);
-    strcat(datetime, " ");
-    strcat(datetime, year);
+    size_t yearpos = has_layout(line, "[aaa aaa _0 00:00:00.000000 0000") ? 28
+                     : has_layout(line, "[aaa aaa _0 00:00:00 0000") ? 21 : 0;
+    // the offset of the time zone can be after the year (%{z}t, %{uz}t), it
+    // isn't used
+    const char *end = line + yearpos + 4;
+    int ok = yearpos > 0 && (*end == ']' || has_layout(end, " +0000]") || has_layout(end, " -0000]"));
+    struct tm tm, norm;
+    time_t epoch = (time_t)-1;
 
     memset(&tm, 0, sizeof(struct tm));
     tm.tm_isdst = -1;
-    strptime(datetime, "%A %b %0d %H:%M:%S %Y", &tm);
+    if (ok) {
+        int year = digits_value(line + yearpos, 4);
+        tm.tm_year = year - 1900;
+        tm.tm_mon = name_index(line + 5, "JanFebMarAprMayJunJulAugSepOctNovDec");
+        tm.tm_mday = digits_value(line + 9, 2);
+        tm.tm_hour = digits_value(line + 12, 2);
+        tm.tm_min = digits_value(line + 15, 2);
+        tm.tm_sec = digits_value(line + 18, 2);
+        ok = name_index(line + 1, "SunMonTueWedThuFriSat") >= 0 && tm.tm_mon >= 0
+             && tm.tm_mday >= 1 && tm.tm_mday <= mdays[tm.tm_mon]
+             && (tm.tm_mon != 1 || tm.tm_mday < 29 || (year % 4 == 0 && year % 100 != 0) || year % 400 == 0)
+             && tm.tm_hour <= 23 && tm.tm_min <= 59 && tm.tm_sec <= 60;
+    }
+    if (ok) {
+        // mktime() normalizes its argument: a second 60 stays only if the time
+        // zone has leap seconds, otherwise the timestamp is the next second. -1
+        // is a time too (1969-12-31 23:59:59 UTC), tm_wday is set only on success
+        norm = tm;
+        norm.tm_wday = -1;
+        epoch = mktime(&norm);
+        ok = norm.tm_wday >= 0 && (tm.tm_sec < 60 || norm.tm_sec == 60);
+    }
+    // no date (eg. 'ErrorLog syslog'), another format, or an impossible date: a
+    // wrong one would look like a real one
+    if (!ok) {
+        set_warning(l, "Can't find the date at the beginning of the line!", 0, l->log_entry_raw_length);
+        return 1;
+    }
 
     char date[80] = {0};
     snprintf(date, sizeof(date), "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year+1900, tm.tm_mon+1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     l->log_date_iso = mscl_stradd(l, date, 19);
-    float mili = strtof(millisec, NULL);
-    l->log_date_timestamp = mktime(&tm);
-    l->log_date_timestamp += mili;
+    l->log_date_timestamp = epoch;
+    if (yearpos == 28) {
+        l->log_date_timestamp += (float)(digits_value(line + 21, 6) / 1e6);
+    }
 
     return 0;
 }
@@ -1490,6 +1557,9 @@ static int find_in_window(const char *line, size_t pos, size_t window, size_t le
     return 1;
 }
 
+static int ap_own_prefix(const char *line, size_t len);
+static size_t ap_group_end(const char *line, size_t pos, size_t len);
+
 // the fields of an Apache line after ' ModSecurity:' (toffset); it returns 1
 // if the line can't be parsed
 static int parse_apache_part(char *line, size_t toffset, size_t len, logdata *l, size_t fieldend) {
@@ -1497,29 +1567,37 @@ static int parse_apache_part(char *line, size_t toffset, size_t len, logdata *l,
     size_t matches[2];
     int mcnt;
 
-    // catch the [client ...] (or [remote ...]) field; its first possible
-    // position is 65, and it's in the prefix of Apache, before
-    // ' ModSecurity:' (toffset - 13), not in the message
+    // catch the [client ...] field, or [remote ...] (it can be a proxy) if there
+    // is no [client ...]; its first possible position is 65, and it's in the
+    // prefix of Apache, before ' ModSecurity:' (toffset - 13), not in the
+    // message. A prefix that names the module of ModSecurity can be shorter, so
+    // there it's the first one of the prefix: that has the port, the second one
+    // is of mod_security2
+    size_t prefixlen = toffset - 13;
+    size_t from = ap_own_prefix(line, prefixlen) ? 0 : 65;
+    size_t window = (prefixlen > from) ? prefixlen - from : 0;
     memset(matches, '\0', sizeof(size_t)*2);
-    size_t prefixlen = (toffset - 13 > 65) ? toffset - 13 - 65 : 0;
-    mcnt = find_in_window(line, 65, prefixlen, len, "[client ", 8, &matches);
+    mcnt = find_in_window(line, from, window, len, "[client ", 8, &matches);
     if (mcnt != 1) {
-        mcnt = find_in_window(line, 65, prefixlen, len, "[remote ", 8, &matches);
-        if (mcnt != 1) {
-            set_error(l, "Can't find [client] or [remote] field!", 0, len);
-            return 1;
-        }
+        mcnt = find_in_window(line, from, window, len, "[remote ", 8, &matches);
+    }
+    if (mcnt != 1) {
+        set_error(l, "Can't find [client] or [remote] field!", 0, len);
+        return 1;
     }
     size_t pos = matches[0] + matches[1];
 
-    // the value ends at the ']'
+    // the value ends at the ']' of the group; '[ADDR]:PORT' with a link-local
+    // address, the longest name of an interface (15 bytes) and a port of 5
+    // digits just fits
+    size_t end = ap_group_end(line, matches[0], len);
     size_t ci = 0;
     size_t k = pos;
     char client[50];
-    while(k < len && line[k] != ']' && line[k] != '\0' && ci < sizeof(client)-1) {
+    while(k < end && ci < sizeof(client)-1) {
         client[ci++] = line[k++];
     }
-    if (k < len && line[k] != ']') {
+    if (k < end) {
         set_error(l, "[client] field is truncated!", pos, k);
         ci = utf8_cut_len(client, ci, line[k]);
     }
@@ -1607,23 +1685,311 @@ static size_t modsec_offset(loglinetype t) {
     return (t == LOG_TYPE_APACHE) ? 90 : 30;
 }
 
-// a line of len bytes is too short to have ' ModSecurity:' after the prefix
+// a line of len bytes is too short to have ' ModSecurity:' after the prefix;
+// not for an Apache line that names the module of ModSecurity (ap_own_prefix())
 static int too_short_for_marker(size_t len, loglinetype t) {
     return len <= modsec_offset(t) + 13;
 }
 
 
-// the position of the first ' ModSecurity:' after the shortest prefix of the
-// server (modsec_offset()) in the first len bytes of line, or len if there
-// isn't any, or the line is too short; parse_copy() and the rejected lines
-// (is_modsec_line()) use it, so they decide the same way
-static size_t modsec_marker(const char *line, size_t len, loglinetype t) {
-    size_t offset = modsec_offset(t);
-    if (too_short_for_marker(len, t)) {
+// the number of the digits of line from pos (not after len)
+static size_t count_digits(const char *line, size_t pos, size_t len) {
+    size_t k = pos;
+    while (k < len && line[k] >= '0' && line[k] <= '9') {
+        k++;
+    }
+    return k - pos;
+}
+
+// nginx writes a line of its error log as
+//   YYYY/MM/DD HH:MM:SS [LEVEL] PID#TID: [*CID ]MESSAGE
+// (ngx_log_error_core(), src/core/ngx_log.c), and the message of the
+// ModSecurity connector starts with 'ModSecurity:', or with
+// '[client ADDR] ModSecurity:' (the log of a disruptive action). Anywhere else
+// ' ModSecurity:' is a text of another message; a message of the server can
+// quote text chosen by the client (eg. the path or the Referer).
+// The position of the ' ' before this 'ModSecurity:', or len
+static size_t ngx_marker(const char *line, size_t len) {
+    static const char date[] = "0000/00/00 00:00:00 [";
+    size_t k, n;
+
+    if (len < sizeof(date) - 1) {
         return len;
     }
+    // '0' stands for any digit
+    for (k = 0; k < sizeof(date) - 1; k++) {
+        if (date[k] == '0' ? count_digits(line, k, k+1) == 0 : line[k] != date[k]) {
+            return len;
+        }
+    }
+    // LEVEL
+    while (k < len && line[k] >= 'a' && line[k] <= 'z') {
+        k++;
+    }
+    if (len - k < 2 || line[k] != ']' || line[k+1] != ' ') {
+        return len;
+    }
+    k += 2;
+    // PID#TID:
+    n = count_digits(line, k, len);
+    k += n;
+    if (n == 0 || k >= len || line[k] != '#') {
+        return len;
+    }
+    k++;
+    n = count_digits(line, k, len);
+    k += n;
+    if (n == 0 || k >= len || line[k] != ':') {
+        return len;
+    }
+    k++;
+    // *CID, there is none if the message isn't about a connection
+    if (len - k > 2 && line[k] == ' ' && line[k+1] == '*') {
+        n = count_digits(line, k+2, len);
+        if (n > 0) {
+            k += 2 + n;
+        }
+    }
+    // [client ADDR]
+    if (len - k > 9 && memcmp(line + k, " [client ", 9) == 0) {
+        n = k + 9;
+        while (n < len && line[n] != ' ' && line[n] != ']') {
+            n++;
+        }
+        if (n > k + 9 && n < len && line[n] == ']') {
+            k = n + 1;
+        }
+    }
+    if (len - k < 13 || memcmp(line + k, " ModSecurity:", 13) != 0) {
+        return len;
+    }
+    return k;
+}
+
+// the position after ' FILE(LINE):' at pos, or pos if there isn't one there
+// (%F of ErrorLogFormat)
+static size_t ap_skip_source(const char *line, size_t pos, size_t len) {
+    size_t k = pos + 1, n;
+
+    if (pos >= len || line[pos] != ' ') {
+        return pos;
+    }
+    while (k < len && ((line[k] >= 'a' && line[k] <= 'z') || (line[k] >= 'A' && line[k] <= 'Z')
+                       || (line[k] >= '0' && line[k] <= '9') || line[k] == '_' || line[k] == '-' || line[k] == '.'
+                       || line[k] == '/')) {
+        k++;
+    }
+    if (k == pos + 1 || k >= len || line[k] != '(') {
+        return pos;
+    }
+    n = count_digits(line, k + 1, len);
+    k += 1 + n;
+    if (n == 0 || len - k < 2 || line[k] != ')' || line[k+1] != ':') {
+        return pos;
+    }
+    return k + 2;
+}
+
+// the position after ' (CODE)TEXT:' at pos, or pos if there isn't one there
+// (%E of ErrorLogFormat, the status of the system)
+static size_t ap_skip_status(const char *line, size_t pos, size_t len) {
+    size_t k, n;
+
+    if (len - pos < 2 || line[pos] != ' ' || line[pos+1] != '(') {
+        return pos;
+    }
+    n = count_digits(line, pos + 2, len);
+    k = pos + 2 + n;
+    if (n == 0 || k >= len || line[k] != ')') {
+        return pos;
+    }
+    while (k < len && line[k] != ':' && line[k] != '[' && line[k] != ']') {
+        k++;
+    }
+    return (k < len && line[k] == ':') ? k + 1 : pos;
+}
+
+// the position after '[ADDR]' or '[ADDR]:PORT' at pos, or pos if there isn't one
+// there: an IPv6 address as %{b}a of ErrorLogFormat writes it
+// (log_formatted_address(), server/log.c). The name of the interface follows a
+// link-local address (fe80::1%eth0, apr_sockaddr_ip_get())
+static size_t ap_skip_ipv6(const char *line, size_t pos, size_t len) {
+    size_t k = pos + 1, n = 0;
+    char addr[46] = {0};            // INET6_ADDRSTRLEN
+    unsigned char bin[16];
+
+    while (k < len && n < sizeof(addr)-1 && line[k] != ']' && line[k] != '%' && line[k] != '\0') {
+        addr[n++] = line[k++];
+    }
+    if (inet_pton(AF_INET6, addr, bin) != 1) {
+        return pos;
+    }
+    if (k < len && line[k] == '%') {
+        n = ++k;
+        while (k < len && ((line[k] >= 'a' && line[k] <= 'z') || (line[k] >= 'A' && line[k] <= 'Z')
+                           || (line[k] >= '0' && line[k] <= '9') || line[k] == '_' || line[k] == '-'
+                           || line[k] == '.')) {
+            k++;
+        }
+        if (k == n) {
+            return pos;
+        }
+    }
+    if (k >= len || line[k] != ']') {
+        return pos;
+    }
+    k++;
+    n = count_digits(line, k + 1, len);
+    return (n > 0 && line[k] == ':') ? k + 1 + n : k;
+}
+
+// the position of the ']' that ends the group whose '[' is at pos, or len if
+// its end isn't certain: only the '[' of one IPv6 address can be in a group,
+// right before its end
+static size_t ap_group_end(const char *line, size_t pos, size_t len) {
+    size_t k = pos + 1;
+
+    while (k < len && line[k] != ']' && line[k] != '[') {
+        k++;
+    }
+    if (k < len && line[k] == '[') {
+        k = ap_skip_ipv6(line, k, len);
+    }
+    return (k < len && line[k] == ']') ? k : len;
+}
+
+// a group of n bytes (without the '[' and ']') as 'MODULE:LEVEL': 0 if it isn't
+// one, 1 if MODULE is ModSecurity, 2 if it's another module. MODULE is the name
+// of a module of Apache without '_module' (a C identifier), LEVEL is a level
+// name of Apache (priorities[], server/log.c). mod_security2 is 'security2',
+// the connector of libmodsecurity3 is 'security3'; a message without a module
+// is '[:error]' ('[-:error]' with %-m), and '[error]' on Apache 2.2.
+static int ap_module_group(const char *s, size_t n) {
+    static const char levels[][8] = {
+        "emerg", "alert", "crit", "error", "warn", "notice", "info", "debug",
+        "trace1", "trace2", "trace3", "trace4", "trace5", "trace6", "trace7", "trace8"
+    };
+    size_t k = 0, i;
+
+    while (k < n && ((s[k] >= 'a' && s[k] <= 'z') || (s[k] >= 'A' && s[k] <= 'Z') || s[k] == '_'
+                     || (k > 0 && s[k] >= '0' && s[k] <= '9'))) {
+        k++;
+    }
+    if (k == 0 || k >= n || s[k] != ':') {
+        return 0;
+    }
+    for (i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+        if (strlen(levels[i]) == n - k - 1 && memcmp(s + k + 1, levels[i], n - k - 1) == 0) {
+            return (k == 9 && (memcmp(s, "security2", 9) == 0 || memcmp(s, "security3", 9) == 0)) ? 1 : 2;
+        }
+    }
+    return 0;
+}
+
+// 1 if the prefix (the first len bytes of line) names the module of ModSecurity
+// in its first or second group, and has a [client] (or [remote]) field
+static int ap_own_prefix(const char *line, size_t len) {
+    size_t k = 0;
+    int own = 0;
+
+    for (int i = 0; i < 2 && !own && k < len && line[k] == '['; i++) {
+        size_t e = ap_group_end(line, k, len);
+        if (e == len) {
+            return 0;
+        }
+        own = ap_module_group(line + k + 1, e - k - 1) == 1;
+        k = e + 2;
+    }
+    // a run of groups: '[client ' can be at the beginning of the line too
+    return own && (memcmp(line, "[client ", 8) == 0 || memcmp(line, "[remote ", 8) == 0
+                   || mscl_find(line, len, " [client ", 9) != NULL || mscl_find(line, len, " [remote ", 9) != NULL);
+}
+
+// Apache writes the prefix of its error log as set by ErrorLogFormat, by
+// default
+//   [DATE] [MODULE:LEVEL] [pid PID:tid TID] [client ADDR:PORT] MESSAGE
+// and the message of mod_security2 starts with '[client ADDR] ModSecurity:'
+// (or with 'ModSecurity:'). So ' ModSecurity:' has to follow a run of '[...]'
+// groups that starts at the beginning of the line; only the source file and the
+// status of the system, which have no brackets, can be between them. Anywhere
+// else it's a text of another message; a message of the server can quote text
+// chosen by the client (eg. the path or the Referer). A '[' in a group makes
+// its end uncertain, such a line isn't accepted (except the one of an IPv6
+// address, see ap_group_end()).
+// Another module can write text of the client as its whole message (eg.
+// error_log() of PHP), then the run looks right. So a '[MODULE:LEVEL]' group of
+// another module makes it not a ModSecurity line. By default it's the group
+// after the date, but ErrorLogFormat can put it anywhere, so every group of the
+// run is checked: one of another module is enough, even next to a
+// '[security2:error]' (that's a copy in the message, the server writes its own
+// group before the message). '[MODULE] [LEVEL]' isn't recognised: it can't be
+// told apart from '[SERVER] [LEVEL]' (%v, eg. '[localhost] [error]').
+// The position of the ' ' before this 'ModSecurity:', or len; other is set to 1
+// if the line names another module
+static size_t ap_marker(const char *line, size_t len, int *other) {
+    size_t k = 0;
+
+    if (len == 0 || line[0] != '[') {
+        return len;
+    }
+    for (;;) {
+        // line[k] is the '[' of a group
+        size_t e = ap_group_end(line, k, len);
+        if (e == len) {
+            return len;
+        }
+        if (ap_module_group(line + k + 1, e - k - 1) == 2) {
+            *other = 1;
+            return len;
+        }
+        k = ap_skip_source(line, e + 1, len);
+        k = ap_skip_status(line, k, len);
+        if (len - k >= 13 && memcmp(line + k, " ModSecurity:", 13) == 0) {
+            return k;
+        }
+        if (len - k < 2 || line[k] != ' ' || line[k+1] != '[') {
+            return len;
+        }
+        k++;
+    }
+}
+
+// the position of ' ModSecurity:' in the first len bytes of line, or len if it
+// isn't a ModSecurity line, or it's too short: only the one right after the
+// prefix of the server counts (ap_marker(), ngx_marker()), and on Apache it
+// can't be before modsec_offset() if the prefix doesn't name the module of
+// ModSecurity (without a module name a short message of another module can't
+// be told apart); parse_copy() and the rejected lines (reject_line()) use
+// it, so they decide the same way.
+// If there is a ' ModSecurity:' in the line, but it isn't accepted, a warning is
+// added: the line can be a rule hit, eg. with a syslog header before the
+// prefix, and the caller has to know that it isn't read
+static size_t modsec_marker(const char *line, size_t len, loglinetype t, logdata *l) {
+    size_t offset = modsec_offset(t);
+    int tooshort = too_short_for_marker(len, t);
+    int other = 0;
+    size_t pos;
+
+    if (t == LOG_TYPE_NGINX) {
+        pos = tooshort ? len : ngx_marker(line, len);
+    }
+    else {
+        pos = ap_marker(line, len, &other);
+        if (pos < len && !ap_own_prefix(line, pos) && (pos < offset || tooshort)) {
+            pos = len;
+        }
+    }
+    if (pos < len || tooshort) {
+        return pos;
+    }
     const char *p = mscl_find(line + offset, len - offset, " ModSecurity:", 13);
-    return (p == NULL) ? len : (size_t)(p - line);
+    if (p != NULL) {
+        pos = (size_t)(p - line);
+        set_warning(l, other ? "' ModSecurity:' is in the line of another Apache module, it isn't used"
+                             : "' ModSecurity:' isn't right after the prefix of the server, it isn't used",
+                    pos, pos + 13);
+    }
+    return len;
 }
 
 // empties the pools, and sets every field to an empty string (parse() has
@@ -1667,16 +2033,14 @@ static int parse_copy(char * line, size_t len, loglinetype t, logdata * l) {
     init_logdata(l);
     // parse() has removed the line ending, and terminated the copy
 
-    // too short for ' ModSecurity:' after the prefix of the server (the
-    // same check as in modsec_marker())
-    if (too_short_for_marker(len, t)) {
+    // first find the " ModSecurity:" string, if exists in the line
+    size_t mpos = modsec_marker(line, len, t, l);
+    // a short line that isn't a ModSecurity line: 1, without an error
+    if (mpos == len && too_short_for_marker(len, t)) {
         return 1;
     }
 
     l->log_entry_raw_length = len;
-
-    // first find the " ModSecurity:" string, if exists in the line
-    size_t mpos = modsec_marker(line, len, t);
     // continue only if it is there
     if (mpos < len) {
         l->entry_is_modsecline = 1;
@@ -1805,11 +2169,6 @@ static int parse_copy(char * line, size_t len, loglinetype t, logdata * l) {
 }
 
 
-// the same check as in parse_copy()
-static int is_modsec_line(const char *line, size_t len, loglinetype t) {
-    return modsec_marker(line, len, t) < len;
-}
-
 // a line that isn't parsed: the fields are initialized (empty), the length is
 // set, and the error is reported (it makes the line broken); if
 // check_modsec, a ModSecurity line is still marked as one, so the caller
@@ -1818,10 +2177,10 @@ static int reject_line(const char *line, size_t len, loglinetype t, logdata *l, 
                        int check_modsec) {
     init_logdata(l);
     l->log_entry_raw_length = len;
-    if (check_modsec) {
-        l->entry_is_modsecline = is_modsec_line(line, len, t);
-    }
     set_error(l, errmsg, errpos, len);
+    if (check_modsec) {
+        l->entry_is_modsecline = modsec_marker(line, len, t, l) < len;
+    }
     return 1;
 }
 

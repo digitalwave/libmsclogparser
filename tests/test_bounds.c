@@ -20,6 +20,8 @@ run with tiny buffers too, see tests/test_bounds_tiny.c.
 #define NGX_NOSPACE "2022/12/20 17:04:13 [info] 1#1: *1 ModSecurity:"
 #define NGX_HEAD "2022/12/20 17:04:13 [info] 1#1: *1 ModSecurity: "
 #define NGX_TAIL " [hostname \"192.0.2.1\"] [uri \"/index.php\"] [unique_id \"168142074224.426959\"], client: 192.0.2.10, server: www.example.test, request: \"GET / HTTP/1.1\", host: \"www.example.test\""
+#define ERR_MARKER "' ModSecurity:' isn't right after the prefix of the server, it isn't used"
+#define ERR_MODULE "' ModSecurity:' is in the line of another Apache module, it isn't used"
 #define FIELDS " [file \"/etc/crs/rules/REQUEST-942.conf\"] [line \"92\"] [id \"942100\"] [msg \"SQL Injection Attack\"] [severity \"CRITICAL\"]"
 
 // with tiny (overridden) buffers the pools are full early, the values
@@ -809,9 +811,29 @@ static void test_line_too_long(void) {
     CHECK(rc == 1 && l.entry_is_modsecline == 0 && l.entry_is_broken == 1, "too long other line: rc=%d modsecline=%d",
           rc, l.entry_is_modsecline);
     memcpy(other + MSCLOG_LINE_BUFF_SIZE - 13, " ModSecurity:", 13);
+    // the marker counts only right after the prefix of the server, otherwise
+    // there is a warning too
+    memset(&l, '\0', sizeof(logdata));
+    rc = parse(other, MSCLOG_LINE_BUFF_SIZE, LOG_TYPE_APACHE, &l);
+    CHECK(rc == 1 && l.entry_is_modsecline == 0, "too long line, marker at the end: rc=%d modsecline=%d",
+          rc, l.entry_is_modsecline);
+    CHECKV(l.entry_is_broken == 1 && l.log_entry_errors_cnt == 2
+           && has_error(&l, "The line is too long, it can't be parsed!") && has_error(&l, ERR_MARKER),
+           "too long line, marker at the end: errors=%d", l.log_entry_errors_cnt);
+    memcpy(other, AP_HEAD, strlen(AP_HEAD));
+    memset(&l, '\0', sizeof(logdata));
+    rc = parse(other, MSCLOG_LINE_BUFF_SIZE, LOG_TYPE_APACHE, &l);
+    CHECK(rc == 1 && l.entry_is_modsecline == 1, "too long line, marker after the prefix: rc=%d modsecline=%d",
+          rc, l.entry_is_modsecline);
+    memset(other, 'x', strlen(AP_HEAD));
     memset(&l, '\0', sizeof(logdata));
     rc = parse(other, MSCLOG_LINE_BUFF_SIZE, LOG_TYPE_NGINX, &l);
-    CHECK(rc == 1 && l.entry_is_modsecline == 1, "too long line, marker at the end: rc=%d modsecline=%d",
+    CHECK(rc == 1 && l.entry_is_modsecline == 0, "too long nginx line, marker at the end: rc=%d modsecline=%d",
+          rc, l.entry_is_modsecline);
+    memcpy(other, NGX_HEAD, strlen(NGX_HEAD));
+    memset(&l, '\0', sizeof(logdata));
+    rc = parse(other, MSCLOG_LINE_BUFF_SIZE, LOG_TYPE_NGINX, &l);
+    CHECK(rc == 1 && l.entry_is_modsecline == 1, "too long nginx line, marker after the prefix: rc=%d modsecline=%d",
           rc, l.entry_is_modsecline);
     memset(other, 'x', MSCLOG_LINE_BUFF_SIZE + 1);
     memcpy(other + MSCLOG_LINE_BUFF_SIZE - 12, " ModSecurity:", 13);
@@ -899,11 +921,16 @@ static void test_nul_in_line(void) {
                   "NUL at the end: rc=%d", rc);
         }
         else {
-            CHECK(rc == 1 && l.entry_is_broken == 1 && l.log_entry_errors_cnt == 1
+            CHECK(rc == 1 && l.entry_is_broken == 1
                   && has_error(&l, "The line contains a NUL character, it can't be parsed!"),
-                  "NUL at %zu: rc=%d broken=%d errors=%d", positions[i], rc, l.entry_is_broken, l.log_entry_errors_cnt);
-            // it's still a ModSecurity line, wherever the NUL is
-            CHECK(l.entry_is_modsecline == 1, "NUL at %zu: modsecline=%d", positions[i], l.entry_is_modsecline);
+                  "NUL at %zu: rc=%d broken=%d", positions[i], rc, l.entry_is_broken);
+            // it's still a ModSecurity line, wherever the NUL is after the
+            // beginning of the prefix; a line that starts with it isn't one,
+            // and there is a warning too
+            CHECKV(l.log_entry_errors_cnt == (positions[i] > 0 ? 1 : 2) && has_error(&l, ERR_MARKER) == (positions[i] == 0),
+                   "NUL at %zu: errors=%d", positions[i], l.log_entry_errors_cnt);
+            CHECK(l.entry_is_modsecline == (positions[i] > 0), "NUL at %zu: modsecline=%d", positions[i],
+                  l.entry_is_modsecline);
             CHECK(l.log_entry_raw_length == len && l.log_rule_id[0] == '\0' && l.log_uri[0] == '\0',
                   "NUL at %zu: length %zu id '%s'", positions[i], l.log_entry_raw_length, l.log_rule_id);
             l.lineerrpool.currptr = l.lineerrpool.pool;
@@ -917,6 +944,32 @@ static void test_nul_in_line(void) {
         free(b);
     }
     free(s);
+}
+
+// a line of another Apache module that is too long, or has a NUL character: there
+// is a warning for its ' ModSecurity:' too
+static void test_other_module_rejected(void) {
+    static const char head[] = "[Thu Feb 15 13:07:04.494742 2024] [proxy_fcgi:error] [pid 1:tid 2] [client 192.0.2.10:1234] ModSecurity: ";
+    const char *errors[] = { "The line is too long, it can't be parsed!", "The line contains a NUL character, it can't be parsed!" };
+    size_t lens[] = { MSCLOG_LINE_BUFF_SIZE, sizeof(head) + 100 };
+
+    for (int i = 0; i < 2; i++) {
+        logdata l;
+        char *s = rep('x', lens[i]);
+        memcpy(s, head, sizeof(head) - 1);
+        if (i == 1) {
+            s[sizeof(head) + 10] = '\0';
+        }
+        memset(&l, 0xa5, sizeof(logdata));
+        int rc = parse(s, lens[i], LOG_TYPE_APACHE, &l);
+        CHECK(rc == 1 && l.entry_is_modsecline == 0 && l.entry_is_broken == 1, "other module %d: rc=%d modsecline=%d broken=%d",
+              i, rc, l.entry_is_modsecline, l.entry_is_broken);
+        CHECKV(l.log_entry_errors_cnt == 2 && has_error(&l, errors[i]) && has_error(&l, ERR_MODULE),
+               "other module %d: errors=%d", i, l.log_entry_errors_cnt);
+        check_invariants("other module", &l);
+        check_errors("other module", &l);
+        free(s);
+    }
 }
 
 // parse_checked(): a len bigger than the line parses the whole line, and adds
@@ -966,6 +1019,7 @@ int main(void) {
     test_reuse_logdata();
     test_unknown_type();
     test_nul_in_line();
+    test_other_module_rejected();
     test_parse_checked();
     test_regular_lines();
     test_long_message();
