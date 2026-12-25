@@ -186,7 +186,29 @@ The size of the pool is part of the ABI (the pools are embedded in `logdata`), s
 ##### `entry_is_modsecline`
 Indicates that the line is produced by ModSecurity.
 
-This is determined by searching for the `' ModSecurity:'` substring (please note the leading space and `:`). If found, this value is 1, otherwise 0. If 0, the common fields are not filled (`date_iso`, `date_epoch`, `client`).
+This is determined by the `' ModSecurity:'` substring (please note the leading space and `:`). It counts only right after the prefix of the server, at the beginning of the line. Anywhere else it's a text of another message; a message of the server can quote text chosen by the client (eg. the path or the Referer).
+
+* Nginx: `YYYY/MM/DD HH:MM:SS [level] pid#tid: [*cid ]`, optionally followed by `[client ADDR] ` (the log of a disruptive action).
+* Apache: a run of `[...]` groups separated by one space, eg. `[date] [module:level] [pid N:tid M] [client ADDR:PORT] [client ADDR] `. The source file (`%F`, `file.c(12):`) and the status of the system (`%E`, `(13)Permission denied:`) can be between them. A group can end with an IPv6 address in brackets (`[client [ADDR]:PORT]`, `%{b}a`); with any other `[` in a group the line isn't accepted.
+
+On Apache:
+
+* A line that names another module than `security2` or `security3` as `[module:level]` (eg. `[php:notice]`) isn't a ModSecurity line. An `ErrorLogFormat` has to write the module as `[%m:%l]`: `[%m] [%l]` (eg. `[php] [notice]`) isn't recognised, because it can't be told apart from `[%v] [%l]` (eg. `[localhost] [error]`).
+* If the module isn't written like this (`[:error]`, `[error]`, `[php] [notice]`), a message of another module can be taken as a ModSecurity line.
+* `' ModSecurity:'` can't be before the 90th byte of the line, except if the first or second group is `[security2:level]` or `[security3:level]`, and there is a `[client ...]` or `[remote ...]` before it.
+* An `ErrorLogFormat` that writes anything else without brackets before the message (eg. `%v`, or a JSON format) isn't supported.
+* Don't put a value chosen by the client (eg. `%{Referer}i`) before `%M`: with a `]` in it the parser can't tell where the prefix ends.
+
+If there is something before the prefix (a syslog header, a container timestamp, a blank), skip it, and call `parse(line + n, len - n, ...)`. The date is read from the beginning of the line too; with `ErrorLog syslog` Apache writes no date after the header, so there `date_iso` is empty.
+
+If there is a `' ModSecurity:'` in the line that isn't accepted, `parse()` adds a warning with its position. `entry_is_broken` stays 0, because it can be an ordinary error line too. The warning is one of these:
+
+* `' ModSecurity:' isn't right after the prefix of the server, it isn't used` (eg. there is a syslog header before the prefix, or the server quotes a text of the client)
+* `' ModSecurity:' is in the line of another Apache module, it isn't used`
+
+There is no warning if it's before the 90th byte of the line (Nginx: the 30th).
+
+If found, this value is 1, otherwise 0. If 0, the common fields are not filled (`date_iso`, `date_epoch`, `client`).
 
 Type: `int`
 Eg.: `0` | `1`
@@ -220,6 +242,8 @@ will give
 2022-11-05 13:19:51
 ```
 
+On Apache the date has to be at the beginning of the line, with or without microseconds (`[Sat Nov 05 13:19:51 2022]`); the first digit of the day can be a blank. The offset of the time zone can be after the year (`[Sat Nov 05 13:19:51 2022 +0100]`, `%{z}t` or `%{uz}t`), but it isn't used: `log_date_timestamp` is always calculated in the time zone of the process. If the date isn't there, it has another format, or it's impossible (eg. `Feb 30`, or a second 60, if the time zone of the process has no leap seconds), this field is empty, `log_date_timestamp` is 0, and the warning is `Can't find the date at the beginning of the line!`.
+
 ##### `log_date_timestamp`
 Contains the parsed date field from the log in unix timestamp.
 
@@ -251,7 +275,7 @@ will give
 45.134.144.140 (Nginx)
 ```
 
-As you can see, in case of Apache the parser will process the first `[client]` field. In case of Nginx this value is at the end of the line, in the `, client: ADDR, server: NAME` part that Nginx appends to the line. This part isn't escaped, and the client can send a fake one (eg. in the request line, or in a header), so the value is used only in the same cases as [`log_server`](#log_server): if the `, client: ADDR, server: ` is right after the ModSecurity part (after its last field), the end of the ModSecurity part isn't ambiguous, and the line isn't cut by Nginx. More (fake) `, client: ADDR, server: ` parts after it don't matter, unless one of them follows a fake `[ref "..."]` or `[unique_id "..."]` (eg. in the referrer): that's another possible end of the ModSecurity part, so the end is ambiguous, and neither the fields nor `log_client` are used (see the beginning of this document). Otherwise `log_client` is an empty string; an injection can hide the address, but can't replace it.
+As you can see, in case of Apache the parser will process the first `[client]` field, or the first `[remote]` if there is no `[client]`. If the line doesn't name the module of ModSecurity (eg. `[:error]`), only the fields after the 65th byte count, so with a short prefix it can be the second one, without the port. An IPv6 address written by `%{b}a` keeps the brackets (`[2001:db8::1]:54321`). In case of Nginx this value is at the end of the line, in the `, client: ADDR, server: NAME` part that Nginx appends to the line. This part isn't escaped, and the client can send a fake one (eg. in the request line, or in a header), so the value is used only in the same cases as [`log_server`](#log_server): if the `, client: ADDR, server: ` is right after the ModSecurity part (after its last field), the end of the ModSecurity part isn't ambiguous, and the line isn't cut by Nginx. More (fake) `, client: ADDR, server: ` parts after it don't matter, unless one of them follows a fake `[ref "..."]` or `[unique_id "..."]` (eg. in the referrer): that's another possible end of the ModSecurity part, so the end is ambiguous, and neither the fields nor `log_client` are used (see the beginning of this document). Otherwise `log_client` is an empty string; an injection can hide the address, but can't replace it.
 
 ##### `log_entry_class`
 Contains the parsed ModSecurity message type.
@@ -623,7 +647,7 @@ typedef struct msclogerr {
 To get the items, you can use the method `read_msclog_err()`. See this [methods](#methods) section.
 
 ##### `log_entry_errors_cnt`
-Contains the number of errors.
+Contains the number of errors and warnings. A warning doesn't set `entry_is_broken`, and a line that isn't a ModSecurity line can have one too, see [`entry_is_modsecline`](#entry_is_modsecline).
 
 Type: `int`
 
