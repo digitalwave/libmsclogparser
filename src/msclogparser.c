@@ -2097,6 +2097,9 @@ static void init_logdata(logdata *l) {
     l->datapool.offset = 0;
 
     // initialize string pointers with an empty string
+    // the timestamp is a double (log_date_timestamp), its place in fields[]
+    // isn't used: an empty string too, so a caller can walk the whole array
+    l->fields[LOGFIELD_LOG_DATE_TIMESTAMP] = mscl_emptystr;
     l->log_date_iso               = mscl_stradd(l, "", 0);
     l->log_client                 = mscl_stradd(l, "", 0);
     l->log_modsec_msg             = mscl_stradd(l, "", 0);
