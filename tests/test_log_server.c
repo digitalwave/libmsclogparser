@@ -1195,7 +1195,11 @@ int main(void) {
         CHECK(l.log_server != NULL && strcmp(l.log_server, c->server) == 0, "%s: log_server '%s'", c->name, l.log_server);
         CHECK(l.log_server == NULL || strstr(l.log_server, "evil") == NULL, "%s: log_server is the fake", c->name);
         CHECK(l.log_client == NULL || strcmp(l.log_client, "192.0.2.66") != 0, "%s: log_client is the fake", c->name);
-        CHECK(l.log_entry_errors_cnt == (c->error != NULL ? 1 : 0), "%s: errors_cnt %d", c->name, l.log_entry_errors_cnt);
+        // a line cut by nginx has one more error, and it's broken
+        int cut = (type == LOG_TYPE_NGINX && strlen(line) >= NGX_MAX_LINE);
+        CHECK(l.log_entry_errors_cnt == (c->error != NULL ? 1 : 0) + cut, "%s: errors_cnt %d", c->name, l.log_entry_errors_cnt);
+        CHECK(!cut || (l.entry_is_broken == 1 && has_error(&l, "The line was cut by Nginx, the fields can be missing or fakes!")),
+              "%s: cut line, broken=%d", c->name, l.entry_is_broken);
         if (c->error != NULL) {
             CHECK(has_error(&l, c->error), "%s: missing error '%s'", c->name, c->error);
             // the rest of the line is still parsed

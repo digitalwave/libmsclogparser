@@ -287,8 +287,9 @@ static int name_index(const char *s, const char *names) {
     return -1;
 }
 
+static const char mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+
 static int parse_date_apache(const char * line, logdata *l) {
-    static const char mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
 
     // check if the date and time field boundaries are right: with microseconds
     // (the default of Apache), or without them (%t of ErrorLogFormat)
@@ -358,12 +359,33 @@ static int parse_date_nginx(const char * line, logdata *l) {
 
     memset(&tm, 0, sizeof(struct tm));
     tm.tm_isdst = -1;
-    strptime(datetime, "%Y/%m/%d %H:%M:%S", &tm);
+    // strptime() stops at the first value that is out of range, and leaves the
+    // rest of tm unset; it doesn't check the day against the month
+    const char *end = strptime(datetime, "%Y/%m/%d %H:%M:%S", &tm);
+    int year = tm.tm_year + 1900;
+    int ok = end != NULL && *end == '\0' && year >= 0 && year <= 9999
+             && tm.tm_mon >= 0 && tm.tm_mon <= 11 && tm.tm_mday >= 1 && tm.tm_mday <= mdays[tm.tm_mon]
+             && (tm.tm_mon != 1 || tm.tm_mday < 29 || (year % 4 == 0 && year % 100 != 0) || year % 400 == 0)
+             && tm.tm_sec <= 60;
+    time_t epoch = (time_t)-1;
+    if (ok) {
+        // like in parse_date_apache(): -1 is a time too, tm_wday is set only
+        // on success
+        struct tm norm = tm;
+        norm.tm_wday = -1;
+        epoch = mktime(&norm);
+        ok = norm.tm_wday >= 0 && (tm.tm_sec < 60 || norm.tm_sec == 60);
+    }
+    // an impossible date: a wrong one would look like a real one
+    if (!ok) {
+        set_warning(l, "Can't find the date at the beginning of the line!", 0, l->log_entry_raw_length);
+        return 1;
+    }
 
     char date[80] = {0};
     snprintf(date, sizeof(date), "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year+1900, tm.tm_mon+1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     l->log_date_iso = mscl_stradd(l, date, 19);
-    l->log_date_timestamp = mktime(&tm);
+    l->log_date_timestamp = epoch;
 
     return 0;
 }
@@ -691,7 +713,42 @@ static void parse_ngx_warning_message(logdata *l) {
     }
 }
 
-static void find_tags(char *line, const size_t *offset, logdata *l, size_t fieldend) {
+// mod_security2 formats the message with the fields of the rule into a fixed
+// buffer, and appends ' [hostname "..."] [uri "..."] [unique_id "..."]' to it
+// (internal_log_ex(), apache2/apache2_util.c). So a field name that was cut
+// (a partial match of its pattern, eg. ' [v') is followed right by this tail,
+// and it follows a whole field, which ends with '"]'.
+// Anywhere else a partial match is a text of a value: the client can write
+// eg. ' [rev  ' or ' [tag \"x\"]' into the URI, the Host header or the matched
+// data (also at the end of a [data] that the buffer cut), where the '"' is
+// escaped, so it's never a whole pattern, and it can't follow a real '"]':
+// the '"' of the client is '\\"' in the log (mod_security2 writes '\"', and
+// Apache doubles the '\'), while a '\' at the end of a value is '\\\\', so
+// the number of the '\'s before the closing '"' can be divided by 4.
+// libmodsecurity3 doesn't cut its message, and it doesn't escape the '"' in
+// [hostname] and [uri]: on an Nginx line a partial match is never a field.
+// start is the position of the partial match, len is its length; the match of
+// ' [ver ' takes the ' ' of the tail too
+static int cut_field_name(const char *line, size_t start, size_t len, loglinetype linetype) {
+    size_t pos = start + len;
+    if (linetype != LOG_TYPE_APACHE || start < 2 || line[start-2] != '"' || line[start-1] != ']') {
+        return 0;
+    }
+    size_t slashes = 0;
+    while (slashes + 2 < start && line[start-3-slashes] == '\\') {
+        slashes++;
+    }
+    if (slashes % 4 != 0) {
+        return 0;
+    }
+    if (line[pos] == '[' && line[pos-1] == ' ') {
+        pos--;
+    }
+    return strncmp(line + pos, " [hostname \"", 12) == 0;
+}
+
+// tailpos: the position of the first ' [hostname "' after [file], or fieldend
+static void find_tags(char *line, const size_t *offset, logdata *l, size_t fieldend, size_t tailpos, loglinetype linetype) {
 
     size_t matches[2] = { *offset, 0 };
     int mcnt = 1;
@@ -704,6 +761,13 @@ static void find_tags(char *line, const size_t *offset, logdata *l, size_t field
 
         memset(matches, '\0', sizeof(size_t)*2);
         mcnt = find_pattern(line, pos, fieldend, " [tag \"", 3, &matches, MATCH_FIRST);
+        // not a tag: it's in the tail ([hostname] or [uri], sent by the
+        // client), or it's a partial match that isn't a cut field name
+        if (mcnt > 0 && (matches[0] >= tailpos
+                         || (matches[1] < 7 && !cut_field_name(line, matches[0], matches[1], linetype)))) {
+            memset(matches, '\0', sizeof(size_t)*2);
+            mcnt = 0;
+        }
         // if there is no more '[tag]' field, we have to find the '[hostname]'
         if (mcnt == 0) {
             size_t tempcnt = find_pattern(line, pos, fieldend, " [hostname \"", 3, &matches, MATCH_FIRST);
@@ -1037,6 +1101,9 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
     }
     // store the previous match position (+2 is because we leave the leading ' [')
     prevstart = matches[0]+2; // +2 -> leading space + [
+    // the tail starts at the first ' [hostname "' after [file]
+    const char *tail = strstr(line + matches[0], " [hostname \"");
+    size_t tailpos = (tail != NULL && (size_t)(tail - line) < fieldend) ? (size_t)(tail - line) : fieldend;
     char fields[][20] = {
         " [line \"",          // 0
         " [id \"",            // 1
@@ -1058,6 +1125,7 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
     size_t  lastpos = matches[0] + matches[1];
     int           k;         // position in line
     char tfield[20] = {0};
+    char   *cutname = NULL;  // the value of a cut field name, not used
 
     // find the pattern in the line from the current position,
     // and copy the value if it found
@@ -1067,15 +1135,13 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
         match_type mt = ((fi == 9) ? MATCH_FIRST : MATCH_LAST);
         mcnt = find_pattern(line, lastpos-1, fieldend, fields[fi], 3, &matches, mt);
         if (mcnt > 0) {
-            // if the found pattern is shorter than given, check
-            // whether the next chars are space or '['
-            // if not, then it's not a (truncated) field
-            if (strlen(fields[fi]) > matches[1]) {
-                size_t nextpos = matches[0]+matches[1];
-                if (line[nextpos] == '\0' || (line[nextpos] != ' ' && line[nextpos+1] != '[')) {
-                    fi++;
-                    continue;
-                }
+            // if the found pattern is shorter than given, it's a field only
+            // if it's a cut field name (see cut_field_name()); if not, it's
+            // a text of a value. A [tag] in the tail isn't a field either
+            if ((strlen(fields[fi]) > matches[1] && !cut_field_name(line, matches[0], matches[1], linetype))
+                || (fi == 9 && matches[0] >= tailpos)) {
+                fi++;
+                continue;
             }
             k = prevstart;
             // based on first char of previous position we choose the current field
@@ -1114,6 +1180,13 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
                     else if (line[k+1] == 'a') {
                         tmp = &l->log_rule_maturity;
                         strcpy(tfield, "[maturity]");
+                        maxlen = 20;
+                    }
+                    else {
+                        // a cut name (' [m'): the value is empty, it isn't
+                        // stored in any of the two fields
+                        tmp = &cutname;
+                        strcpy(tfield, "[msg] or [maturity]");
                         maxlen = 20;
                     }
                     break;
@@ -1187,7 +1260,7 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
 
     // if we are on first [tag]
     if (fi == 9) {
-        find_tags(line, &prevstart, l, fieldend);
+        find_tags(line, &prevstart, l, fieldend, tailpos, linetype);
     }
     prevstart--;
     *pos = prevstart;
@@ -1361,14 +1434,36 @@ typedef struct field_counts {
     int uri;        // '[uri "'
     int unique_id;  // '[unique_id "'
     int ref;        // '[ref "'
+    int repeated;   // a field of the rule (other than [file], [id] and [tag]) is there more than once after the last [file]
 } field_counts;
 
+// the fields of the rule that a message has at most once, besides [file] and
+// [id] (see msre_format_metadata() of mod_security2 and RuleMessage::_details()
+// of libmodsecurity3); only [tag] can be repeated
+// They are counted like the parser searches them: with the ' ' before them,
+// and after the last ' [file "' (the fields are searched from there, a fake
+// one before it, eg. in the matched value, can't replace a real one)
+static const char * const mscl_single_fields[] = {
+    "[line \"", "[rev \"", "[msg \"", "[data \"", "[severity \"", "[ver \"", "[maturity \"", "[accuracy \""
+};
+#define MSCL_SINGLE_FIELDS (sizeof(mscl_single_fields) / sizeof(mscl_single_fields[0]))
+
 static field_counts count_fields(const char *s) {
-    field_counts c = { 0, 0, 0, 0, 0, 0 };
+    field_counts c = { 0, 0, 0, 0, 0, 0, 0 };
+    int single[MSCL_SINGLE_FIELDS] = { 0 };
     const char *start = s;
     while ((s = strchr(s, '[')) != NULL) {
+        for (size_t i = 0; i < MSCL_SINGLE_FIELDS && s > start && s[-1] == ' '; i++) {
+            if (s[1] == mscl_single_fields[i][1]
+                && strncmp(s, mscl_single_fields[i], strlen(mscl_single_fields[i])) == 0 && ++single[i] > 1) {
+                c.repeated = 1;
+            }
+        }
         if (s[1] == 'f' && strncmp(s, "[file \"", 7) == 0 && s > start && s[-1] == ' ') {
             c.file++;
+            // only the fields after the last [file] count
+            memset(single, 0, sizeof(single));
+            c.repeated = 0;
         }
         else if (s[1] == 'i' && strncmp(s, "[id \"", 5) == 0) {
             c.id++;
@@ -2002,6 +2097,9 @@ static void init_logdata(logdata *l) {
     l->datapool.offset = 0;
 
     // initialize string pointers with an empty string
+    // the timestamp is a double (log_date_timestamp), its place in fields[]
+    // isn't used: an empty string too, so a caller can walk the whole array
+    l->fields[LOGFIELD_LOG_DATE_TIMESTAMP] = mscl_emptystr;
     l->log_date_iso               = mscl_stradd(l, "", 0);
     l->log_client                 = mscl_stradd(l, "", 0);
     l->log_modsec_msg             = mscl_stradd(l, "", 0);
@@ -2068,6 +2166,22 @@ static int parse_copy(char * line, size_t len, loglinetype t, logdata * l) {
             fakefields = 1;
             set_error(l, "More [file] or [id] fields in the ModSecurity part, the fields aren't used!", mpos + 13,
                       partend);
+        }
+        // the same for the other fields of the rule: libmodsecurity3 writes
+        // [msg] without escaping (a macro in it can expand to a text of the
+        // client), and its older versions [data] too, so eg. a fake
+        // ' [line "1"]' there would replace the real one, and the real fields
+        // before it would be read as the value of [file]
+        else if (!part.ambiguous && fc.repeated) {
+            fakefields = 1;
+            set_error(l, "A field of the rule is repeated in the ModSecurity part, the fields aren't used!", mpos + 13,
+                      partend);
+        }
+        // Nginx cut the line: the variable name and the matched value of
+        // libmodsecurity3 aren't escaped before 3.0.18, so a long value with fake fields
+        // and a fake context in it can push the real ones after the cut
+        if (t == LOG_TYPE_NGINX && ngx_line_cut(len)) {
+            set_error(l, "The line was cut by Nginx, the fields can be missing or fakes!", 0, len);
         }
         if (t == LOG_TYPE_APACHE) {
             parse_date_apache(line, l);

@@ -40,7 +40,7 @@ LUALIBFLAG= -shared -fpic
 LUACFLAGS= -I../src $(LUA_INCLUDE) -L../src/.libs 
 
 all-lua: luabinding.c
-	$(CC) $(LUACFLAGS) $(LUALIBFLAG) -o msclualogparser.so luabinding.c $(LUA_LIB) -lmsclogparser
+	$(CC) $(LUACFLAGS) $(CPPFLAGS) $(CFLAGS) $(LUALIBFLAG) -o msclualogparser.so luabinding.c $(LDFLAGS) $(LUA_LIB) -lmsclogparser
 
 install-exec-lua:
 	mkdir -p $(DESTDIR)$(luaexecdir)
@@ -60,7 +60,7 @@ RUBYLIBFLAG= -shared -fPIC -L$(RUBY_ARCHLIBDIR)
 RUBYCFLAGS= -I../src/ -I$(RUBY_HDRDIR) -I$(RUBY_ARCHHDRDIR) -L../src/.libs
 
 all-ruby: rubybinding.c
-	$(CC) $(RUBYCFLAGS) $(RUBYLIBFLAG) -o mscrubylogparser.so rubybinding.c $(RUBY_LIBRUBYARG) -lmsclogparser
+	$(CC) $(RUBYCFLAGS) $(CPPFLAGS) $(CFLAGS) $(RUBYLIBFLAG) -o mscrubylogparser.so rubybinding.c $(LDFLAGS) $(RUBY_LIBRUBYARG) -lmsclogparser
 
 install-exec-ruby:
 	mkdir -p $(DESTDIR)$(RUBY_VENDORARCHDIR)
@@ -78,8 +78,8 @@ if ENABLE_PHP
 
 all-php: phpbinding.c
 
-	$(CC) -I. -I../src/ -L../src/.libs -DPHP_ATOM_INC $(PHP_INCLUDE_PATH) -DHAVE_CONFIG_H -c phpbinding.c -fPIC -DPIC -o phpbinding.o -lmsclogparser
-	$(CC) -L../src/.libs -shared -fPIC -DPIC phpbinding.o -Wl,-soname -Wl,mscphplogparser.so -o mscphplogparser.so -lmsclogparser
+	$(CC) -I. -I../src/ -L../src/.libs -DPHP_ATOM_INC $(PHP_INCLUDE_PATH) -DHAVE_CONFIG_H $(CPPFLAGS) $(CFLAGS) -c phpbinding.c -fPIC -DPIC -o phpbinding.o -lmsclogparser
+	$(CC) $(CFLAGS) -L../src/.libs $(LDFLAGS) -shared -fPIC -DPIC phpbinding.o -Wl,-soname -Wl,mscphplogparser.so -o mscphplogparser.so -lmsclogparser
 
 install-exec-php:
 	mkdir -p $(DESTDIR)$(PHP_EXT_DIR)
