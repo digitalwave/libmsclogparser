@@ -691,7 +691,42 @@ static void parse_ngx_warning_message(logdata *l) {
     }
 }
 
-static void find_tags(char *line, const size_t *offset, logdata *l, size_t fieldend) {
+// mod_security2 formats the message with the fields of the rule into a fixed
+// buffer, and appends ' [hostname "..."] [uri "..."] [unique_id "..."]' to it
+// (internal_log_ex(), apache2/apache2_util.c). So a field name that was cut
+// (a partial match of its pattern, eg. ' [v') is followed right by this tail,
+// and it follows a whole field, which ends with '"]'.
+// Anywhere else a partial match is a text of a value: the client can write
+// eg. ' [rev  ' or ' [tag \"x\"]' into the URI, the Host header or the matched
+// data (also at the end of a [data] that the buffer cut), where the '"' is
+// escaped, so it's never a whole pattern, and it can't follow a real '"]':
+// the '"' of the client is '\\"' in the log (mod_security2 writes '\"', and
+// Apache doubles the '\'), while a '\' at the end of a value is '\\\\', so
+// the number of the '\'s before the closing '"' can be divided by 4.
+// libmodsecurity3 doesn't cut its message, and it doesn't escape the '"' in
+// [hostname] and [uri]: on an Nginx line a partial match is never a field.
+// start is the position of the partial match, len is its length; the match of
+// ' [ver ' takes the ' ' of the tail too
+static int cut_field_name(const char *line, size_t start, size_t len, loglinetype linetype) {
+    size_t pos = start + len;
+    if (linetype != LOG_TYPE_APACHE || start < 2 || line[start-2] != '"' || line[start-1] != ']') {
+        return 0;
+    }
+    size_t slashes = 0;
+    while (slashes + 2 < start && line[start-3-slashes] == '\\') {
+        slashes++;
+    }
+    if (slashes % 4 != 0) {
+        return 0;
+    }
+    if (line[pos] == '[' && line[pos-1] == ' ') {
+        pos--;
+    }
+    return strncmp(line + pos, " [hostname \"", 12) == 0;
+}
+
+// tailpos: the position of the first ' [hostname "' after [file], or fieldend
+static void find_tags(char *line, const size_t *offset, logdata *l, size_t fieldend, size_t tailpos, loglinetype linetype) {
 
     size_t matches[2] = { *offset, 0 };
     int mcnt = 1;
@@ -704,6 +739,13 @@ static void find_tags(char *line, const size_t *offset, logdata *l, size_t field
 
         memset(matches, '\0', sizeof(size_t)*2);
         mcnt = find_pattern(line, pos, fieldend, " [tag \"", 3, &matches, MATCH_FIRST);
+        // not a tag: it's in the tail ([hostname] or [uri], sent by the
+        // client), or it's a partial match that isn't a cut field name
+        if (mcnt > 0 && (matches[0] >= tailpos
+                         || (matches[1] < 7 && !cut_field_name(line, matches[0], matches[1], linetype)))) {
+            memset(matches, '\0', sizeof(size_t)*2);
+            mcnt = 0;
+        }
         // if there is no more '[tag]' field, we have to find the '[hostname]'
         if (mcnt == 0) {
             size_t tempcnt = find_pattern(line, pos, fieldend, " [hostname \"", 3, &matches, MATCH_FIRST);
@@ -1037,6 +1079,9 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
     }
     // store the previous match position (+2 is because we leave the leading ' [')
     prevstart = matches[0]+2; // +2 -> leading space + [
+    // the tail starts at the first ' [hostname "' after [file]
+    const char *tail = strstr(line + matches[0], " [hostname \"");
+    size_t tailpos = (tail != NULL && (size_t)(tail - line) < fieldend) ? (size_t)(tail - line) : fieldend;
     char fields[][20] = {
         " [line \"",          // 0
         " [id \"",            // 1
@@ -1058,6 +1103,7 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
     size_t  lastpos = matches[0] + matches[1];
     int           k;         // position in line
     char tfield[20] = {0};
+    char   *cutname = NULL;  // the value of a cut field name, not used
 
     // find the pattern in the line from the current position,
     // and copy the value if it found
@@ -1067,15 +1113,13 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
         match_type mt = ((fi == 9) ? MATCH_FIRST : MATCH_LAST);
         mcnt = find_pattern(line, lastpos-1, fieldend, fields[fi], 3, &matches, mt);
         if (mcnt > 0) {
-            // if the found pattern is shorter than given, check
-            // whether the next chars are space or '['
-            // if not, then it's not a (truncated) field
-            if (strlen(fields[fi]) > matches[1]) {
-                size_t nextpos = matches[0]+matches[1];
-                if (line[nextpos] == '\0' || (line[nextpos] != ' ' && line[nextpos+1] != '[')) {
-                    fi++;
-                    continue;
-                }
+            // if the found pattern is shorter than given, it's a field only
+            // if it's a cut field name (see cut_field_name()); if not, it's
+            // a text of a value. A [tag] in the tail isn't a field either
+            if ((strlen(fields[fi]) > matches[1] && !cut_field_name(line, matches[0], matches[1], linetype))
+                || (fi == 9 && matches[0] >= tailpos)) {
+                fi++;
+                continue;
             }
             k = prevstart;
             // based on first char of previous position we choose the current field
@@ -1114,6 +1158,13 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
                     else if (line[k+1] == 'a') {
                         tmp = &l->log_rule_maturity;
                         strcpy(tfield, "[maturity]");
+                        maxlen = 20;
+                    }
+                    else {
+                        // a cut name (' [m'): the value is empty, it isn't
+                        // stored in any of the two fields
+                        tmp = &cutname;
+                        strcpy(tfield, "[msg] or [maturity]");
                         maxlen = 20;
                     }
                     break;
@@ -1187,7 +1238,7 @@ static int parse_regular(char * line, size_t *pos, logdata *l, loglinetype linet
 
     // if we are on first [tag]
     if (fi == 9) {
-        find_tags(line, &prevstart, l, fieldend);
+        find_tags(line, &prevstart, l, fieldend, tailpos, linetype);
     }
     prevstart--;
     *pos = prevstart;
