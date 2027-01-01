@@ -33,6 +33,33 @@ Unreleased
     the first [client] of the prefix, or the first [remote] if there
     is no [client] (it was the first one after the 65th byte): with a
     short prefix it has the port now
+  * Fix: a part of a field name (eg. " [rev ", " [tag ") is a cut
+    field only on an Apache line, after a whole field, if the tail
+    (' [hostname "') follows it, where mod_security2 cuts its
+    message; in a value sent by the client (URI, Host header, matched
+    data) it broke the line: a wrong [id], no [hostname], [uri] and
+    [unique_id], or a fake tag without any error
+  * Fix: a cut " [m" (it can be [msg] or [maturity]) doesn't
+    overwrite the previous field, the error is "Field [msg] or
+    [maturity] is truncated!"
+  * Fix: a " [tag " after the first ' [hostname "' isn't a tag
+  * Fix: a cut field name that ends with a blank (eg. " [ver "
+    before the tail) is reported as that field (it made the previous
+    field truncated)
+  * If a field of the rule ([line], [rev], [msg], [data], [severity],
+    [ver], [maturity], [accuracy]) is repeated in the ModSecurity
+    part after the last [file], the fields aren't used, the line is broken, with the error
+    "A field of the rule is repeated in the ModSecurity part, the
+    fields aren't used!" (libmodsecurity3 doesn't escape [msg], and
+    its older versions [data]: a fake [line] there replaced the real
+    one without any error)
+  * Fix: an impossible date on an Nginx line (eg. 2026/02/30) isn't
+    stored: log_date_iso is empty, log_date_timestamp is 0, and there
+    is a warning (it was a wrong date, eg. 2026-01-00 00:00:00)
+  * fields[LOGFIELD_LOG_DATE_TIMESTAMP] is an empty string, not NULL
+    (the timestamp is in log_date_timestamp)
+  * The Lua, Ruby and PHP bindings are built with CPPFLAGS, CFLAGS
+    and LDFLAGS too
 
 v3.0.0 - 2026-11-22
 -------------------
