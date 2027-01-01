@@ -2177,6 +2177,12 @@ static int parse_copy(char * line, size_t len, loglinetype t, logdata * l) {
             set_error(l, "A field of the rule is repeated in the ModSecurity part, the fields aren't used!", mpos + 13,
                       partend);
         }
+        // Nginx cut the line: the variable name and the matched value of
+        // libmodsecurity3 aren't escaped before 3.0.18, so a long value with fake fields
+        // and a fake context in it can push the real ones after the cut
+        if (t == LOG_TYPE_NGINX && ngx_line_cut(len)) {
+            set_error(l, "The line was cut by Nginx, the fields can be missing or fakes!", 0, len);
+        }
         if (t == LOG_TYPE_APACHE) {
             parse_date_apache(line, l);
         }

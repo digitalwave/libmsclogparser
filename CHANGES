@@ -56,6 +56,11 @@ Unreleased
   * Fix: an impossible date on an Nginx line (eg. 2026/02/30) isn't
     stored: log_date_iso is empty, log_date_timestamp is 0, and there
     is a warning (it was a wrong date, eg. 2026-01-00 00:00:00)
+  * INCOMPATIBLE: an Nginx line of 2047 bytes is always broken, with
+    the error "The line was cut by Nginx, the fields can be missing or
+    fakes!" (libmodsecurity3 before 3.0.18 doesn't escape the name of
+    the variable: a long name with fake fields in it pushed the real
+    fields after the cut of Nginx); the fields are still parsed
   * fields[LOGFIELD_LOG_DATE_TIMESTAMP] is an empty string, not NULL
     (the timestamp is in log_date_timestamp)
   * The Lua, Ruby and PHP bindings are built with CPPFLAGS, CFLAGS

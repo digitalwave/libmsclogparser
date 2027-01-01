@@ -220,6 +220,8 @@ This is decided based if a field recognizable (it has at least one character, eg
 
 A part of a field name (eg. ` [v`) is a chunked field only on an Apache line, if it follows a whole field (`"]`), and the tail (` [hostname "`) follows it: mod_security2 cuts its message there. Anywhere else it's a text of a value (eg. a URI with ` [rev  ` in it, or the end of a chunked `[data]`), not a field; libmodsecurity3 doesn't cut its message, so on an Nginx line it's never a field. A `[tag]` after the first ` [hostname "` isn't a tag either. If only ` [m` is left of the name, it can be `[msg]` or `[maturity]`: the error is `Field [msg] or [maturity] is truncated!`.
 
+A line can be cut so that nothing shows it, and a client can force that: libmodsecurity3 before 3.0.18 doesn't escape the name of the variable in the message, so a long name with fake fields in it can push the real fields after the cut of Nginx (2047 bytes). So an Nginx line of 2047 bytes is always broken, with the error `The line was cut by Nginx, the fields can be missing or fakes!`. The fields are still parsed, but don't trust them on such a line.
+
 Type: `int`
 Eg.: `0` | `1`
 

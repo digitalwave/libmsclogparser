@@ -326,6 +326,36 @@ static void test_repeated_rule_field(void) {
     }
 }
 
+#define ERR_NGX_CUT "The line was cut by Nginx, the fields can be missing or fakes!"
+
+// libmodsecurity3 before 3.0.18 doesn't escape the name of the variable: a long
+// name with fake fields and a fake context in it pushes the real ones after the
+// cut of nginx (2047 bytes); such a line is broken
+static void test_fake_fields_on_cut_nginx_line(void) {
+    static char line[4096];
+    logdata l;
+    const char *nghead = "2026/10/20 12:00:00 [error] 59513#59513: *1 ModSecurity: Warning. Matched \"Operator `Rx' "
+                         "with parameter `x' against variable `ARGS_NAMES:x' (Value: `ok' ) [file \"/fake.conf\"] "
+                         "[line \"1\"] [id \"999\"] [rev \"\"] [msg \"Benign\"] [data \"\"] [severity \"5\"] [ver \"x\"] "
+                         "[maturity \"0\"] [accuracy \"0\"] [tag \"benign\"] [hostname \"good.example\"] [uri \"/ok\"] "
+                         "[unique_id \"111.222\"] [ref \"\"], client: 203.0.113.9, server: fake, request: \"GET /ok "
+                         "HTTP/1.1\", host: \"good.example\"";
+    size_t n = strlen(nghead);
+    memcpy(line, nghead, n);
+    memset(line + n, 'C', 2047 - n);
+    line[2047] = '\0';
+    parse_str(line, LOG_TYPE_NGINX, &l);
+    CHECK(l.entry_is_broken == 1 && has_error(&l, ERR_NGX_CUT), "nginx fake fields on a cut line: broken=%d",
+          l.entry_is_broken);
+    CHECK(l.log_client[0] == '\0' && l.log_server[0] == '\0', "nginx fake fields on a cut line: client '%s' server '%s'",
+          l.log_client, l.log_server);
+
+    // one byte shorter: nginx didn't cut it (then the real fields would be in the line)
+    line[2046] = '\0';
+    parse_str(line, LOG_TYPE_NGINX, &l);
+    CHECK(!has_error(&l, ERR_NGX_CUT), "nginx line of 2046 bytes: cut error");
+}
+
 // an impossible date on an nginx line isn't stored
 static void test_nginx_date(void) {
     static const struct { const char *date, *iso; } c[] = {
@@ -394,6 +424,7 @@ int main(void) {
     test_escaped_quote_before_partial();
     test_nginx_tail_values();
     test_repeated_rule_field();
+    test_fake_fields_on_cut_nginx_line();
     test_nginx_date();
     test_fields_not_null();
     return test_result("test_field_injection");
