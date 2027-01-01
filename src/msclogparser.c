@@ -1412,14 +1412,36 @@ typedef struct field_counts {
     int uri;        // '[uri "'
     int unique_id;  // '[unique_id "'
     int ref;        // '[ref "'
+    int repeated;   // a field of the rule (other than [file], [id] and [tag]) is there more than once after the last [file]
 } field_counts;
 
+// the fields of the rule that a message has at most once, besides [file] and
+// [id] (see msre_format_metadata() of mod_security2 and RuleMessage::_details()
+// of libmodsecurity3); only [tag] can be repeated
+// They are counted like the parser searches them: with the ' ' before them,
+// and after the last ' [file "' (the fields are searched from there, a fake
+// one before it, eg. in the matched value, can't replace a real one)
+static const char * const mscl_single_fields[] = {
+    "[line \"", "[rev \"", "[msg \"", "[data \"", "[severity \"", "[ver \"", "[maturity \"", "[accuracy \""
+};
+#define MSCL_SINGLE_FIELDS (sizeof(mscl_single_fields) / sizeof(mscl_single_fields[0]))
+
 static field_counts count_fields(const char *s) {
-    field_counts c = { 0, 0, 0, 0, 0, 0 };
+    field_counts c = { 0, 0, 0, 0, 0, 0, 0 };
+    int single[MSCL_SINGLE_FIELDS] = { 0 };
     const char *start = s;
     while ((s = strchr(s, '[')) != NULL) {
+        for (size_t i = 0; i < MSCL_SINGLE_FIELDS && s > start && s[-1] == ' '; i++) {
+            if (s[1] == mscl_single_fields[i][1]
+                && strncmp(s, mscl_single_fields[i], strlen(mscl_single_fields[i])) == 0 && ++single[i] > 1) {
+                c.repeated = 1;
+            }
+        }
         if (s[1] == 'f' && strncmp(s, "[file \"", 7) == 0 && s > start && s[-1] == ' ') {
             c.file++;
+            // only the fields after the last [file] count
+            memset(single, 0, sizeof(single));
+            c.repeated = 0;
         }
         else if (s[1] == 'i' && strncmp(s, "[id \"", 5) == 0) {
             c.id++;
@@ -2118,6 +2140,16 @@ static int parse_copy(char * line, size_t len, loglinetype t, logdata * l) {
         if (!part.ambiguous && (fc.file > 1 || fc.id > 1)) {
             fakefields = 1;
             set_error(l, "More [file] or [id] fields in the ModSecurity part, the fields aren't used!", mpos + 13,
+                      partend);
+        }
+        // the same for the other fields of the rule: libmodsecurity3 writes
+        // [msg] without escaping (a macro in it can expand to a text of the
+        // client), and its older versions [data] too, so eg. a fake
+        // ' [line "1"]' there would replace the real one, and the real fields
+        // before it would be read as the value of [file]
+        else if (!part.ambiguous && fc.repeated) {
+            fakefields = 1;
+            set_error(l, "A field of the rule is repeated in the ModSecurity part, the fields aren't used!", mpos + 13,
                       partend);
         }
         if (t == LOG_TYPE_APACHE) {
