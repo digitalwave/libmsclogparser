@@ -287,8 +287,9 @@ static int name_index(const char *s, const char *names) {
     return -1;
 }
 
+static const char mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+
 static int parse_date_apache(const char * line, logdata *l) {
-    static const char mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
 
     // check if the date and time field boundaries are right: with microseconds
     // (the default of Apache), or without them (%t of ErrorLogFormat)
@@ -358,12 +359,33 @@ static int parse_date_nginx(const char * line, logdata *l) {
 
     memset(&tm, 0, sizeof(struct tm));
     tm.tm_isdst = -1;
-    strptime(datetime, "%Y/%m/%d %H:%M:%S", &tm);
+    // strptime() stops at the first value that is out of range, and leaves the
+    // rest of tm unset; it doesn't check the day against the month
+    const char *end = strptime(datetime, "%Y/%m/%d %H:%M:%S", &tm);
+    int year = tm.tm_year + 1900;
+    int ok = end != NULL && *end == '\0' && year >= 0 && year <= 9999
+             && tm.tm_mon >= 0 && tm.tm_mon <= 11 && tm.tm_mday >= 1 && tm.tm_mday <= mdays[tm.tm_mon]
+             && (tm.tm_mon != 1 || tm.tm_mday < 29 || (year % 4 == 0 && year % 100 != 0) || year % 400 == 0)
+             && tm.tm_sec <= 60;
+    time_t epoch = (time_t)-1;
+    if (ok) {
+        // like in parse_date_apache(): -1 is a time too, tm_wday is set only
+        // on success
+        struct tm norm = tm;
+        norm.tm_wday = -1;
+        epoch = mktime(&norm);
+        ok = norm.tm_wday >= 0 && (tm.tm_sec < 60 || norm.tm_sec == 60);
+    }
+    // an impossible date: a wrong one would look like a real one
+    if (!ok) {
+        set_warning(l, "Can't find the date at the beginning of the line!", 0, l->log_entry_raw_length);
+        return 1;
+    }
 
     char date[80] = {0};
     snprintf(date, sizeof(date), "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year+1900, tm.tm_mon+1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     l->log_date_iso = mscl_stradd(l, date, 19);
-    l->log_date_timestamp = mktime(&tm);
+    l->log_date_timestamp = epoch;
 
     return 0;
 }
