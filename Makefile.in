@@ -93,6 +93,7 @@ host_triplet = @host@
 check_PROGRAMS = tests/test_bounds$(EXEEXT) \
 	tests/test_bounds_tiny$(EXEEXT) \
 	tests/test_warning_msg$(EXEEXT) tests/test_log_server$(EXEEXT) \
+	tests/test_field_injection$(EXEEXT) \
 	tests/test_header_c89$(EXEEXT)
 subdir = .
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
@@ -121,6 +122,11 @@ am__v_lt_1 =
 am_tests_test_bounds_tiny_OBJECTS = tests/test_bounds_tiny.$(OBJEXT)
 tests_test_bounds_tiny_OBJECTS = $(am_tests_test_bounds_tiny_OBJECTS)
 tests_test_bounds_tiny_LDADD = $(LDADD)
+am_tests_test_field_injection_OBJECTS =  \
+	tests/test_field_injection.$(OBJEXT)
+tests_test_field_injection_OBJECTS =  \
+	$(am_tests_test_field_injection_OBJECTS)
+tests_test_field_injection_LDADD = $(LDADD)
 am_tests_test_header_c89_OBJECTS =  \
 	tests/test_header_c89-test_header_c89.$(OBJEXT)
 tests_test_header_c89_OBJECTS = $(am_tests_test_header_c89_OBJECTS)
@@ -152,6 +158,7 @@ depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = tests/$(DEPDIR)/test_bounds.Po \
 	tests/$(DEPDIR)/test_bounds_tiny.Po \
+	tests/$(DEPDIR)/test_field_injection.Po \
 	tests/$(DEPDIR)/test_header_c89-test_header_c89.Po \
 	tests/$(DEPDIR)/test_log_server.Po \
 	tests/$(DEPDIR)/test_warning_msg.Po
@@ -176,11 +183,13 @@ am__v_CCLD_0 = @echo "  CCLD    " $@;
 am__v_CCLD_1 = 
 SOURCES = $(tests_test_bounds_SOURCES) \
 	$(tests_test_bounds_tiny_SOURCES) \
+	$(tests_test_field_injection_SOURCES) \
 	$(tests_test_header_c89_SOURCES) \
 	$(tests_test_log_server_SOURCES) \
 	$(tests_test_warning_msg_SOURCES)
 DIST_SOURCES = $(tests_test_bounds_SOURCES) \
 	$(tests_test_bounds_tiny_SOURCES) \
+	$(tests_test_field_injection_SOURCES) \
 	$(tests_test_header_c89_SOURCES) \
 	$(tests_test_log_server_SOURCES) \
 	$(tests_test_warning_msg_SOURCES)
@@ -671,6 +680,7 @@ tests_test_bounds_SOURCES = tests/test_bounds.c tests/test_util.h
 tests_test_bounds_tiny_SOURCES = tests/test_bounds_tiny.c tests/test_util.h
 tests_test_warning_msg_SOURCES = tests/test_warning_msg.c tests/test_util.h
 tests_test_log_server_SOURCES = tests/test_log_server.c tests/test_util.h
+tests_test_field_injection_SOURCES = tests/test_field_injection.c tests/test_util.h
 # only the installed header, as ISO C90
 tests_test_header_c89_SOURCES = tests/test_header_c89.c
 tests_test_header_c89_CPPFLAGS = -I$(top_srcdir)/src
@@ -754,6 +764,12 @@ tests/test_bounds_tiny.$(OBJEXT): tests/$(am__dirstamp) \
 tests/test_bounds_tiny$(EXEEXT): $(tests_test_bounds_tiny_OBJECTS) $(tests_test_bounds_tiny_DEPENDENCIES) $(EXTRA_tests_test_bounds_tiny_DEPENDENCIES) tests/$(am__dirstamp)
 	@rm -f tests/test_bounds_tiny$(EXEEXT)
 	$(AM_V_CCLD)$(LINK) $(tests_test_bounds_tiny_OBJECTS) $(tests_test_bounds_tiny_LDADD) $(LIBS)
+tests/test_field_injection.$(OBJEXT): tests/$(am__dirstamp) \
+	tests/$(DEPDIR)/$(am__dirstamp)
+
+tests/test_field_injection$(EXEEXT): $(tests_test_field_injection_OBJECTS) $(tests_test_field_injection_DEPENDENCIES) $(EXTRA_tests_test_field_injection_DEPENDENCIES) tests/$(am__dirstamp)
+	@rm -f tests/test_field_injection$(EXEEXT)
+	$(AM_V_CCLD)$(LINK) $(tests_test_field_injection_OBJECTS) $(tests_test_field_injection_LDADD) $(LIBS)
 tests/test_header_c89-test_header_c89.$(OBJEXT):  \
 	tests/$(am__dirstamp) tests/$(DEPDIR)/$(am__dirstamp)
 
@@ -782,6 +798,7 @@ distclean-compile:
 
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/test_bounds.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/test_bounds_tiny.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/test_field_injection.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/test_header_c89-test_header_c89.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/test_log_server.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/test_warning_msg.Po@am__quote@ # am--include-marker
@@ -1161,6 +1178,13 @@ tests/test_log_server.log: tests/test_log_server$(EXEEXT)
 	--log-file $$b.log --trs-file $$b.trs \
 	$(am__common_driver_flags) $(AM_LOG_DRIVER_FLAGS) $(LOG_DRIVER_FLAGS) -- $(LOG_COMPILE) \
 	"$$tst" $(AM_TESTS_FD_REDIRECT)
+tests/test_field_injection.log: tests/test_field_injection$(EXEEXT)
+	@p='tests/test_field_injection$(EXEEXT)'; \
+	b='tests/test_field_injection'; \
+	$(am__check_pre) $(LOG_DRIVER) --test-name "$$f" \
+	--log-file $$b.log --trs-file $$b.trs \
+	$(am__common_driver_flags) $(AM_LOG_DRIVER_FLAGS) $(LOG_DRIVER_FLAGS) -- $(LOG_COMPILE) \
+	"$$tst" $(AM_TESTS_FD_REDIRECT)
 tests/test_header_c89.log: tests/test_header_c89$(EXEEXT)
 	@p='tests/test_header_c89$(EXEEXT)'; \
 	b='tests/test_header_c89'; \
@@ -1485,6 +1509,7 @@ distclean: distclean-recursive
 	-rm -f $(am__CONFIG_DISTCLEAN_FILES)
 	-rm -f tests/$(DEPDIR)/test_bounds.Po
 	-rm -f tests/$(DEPDIR)/test_bounds_tiny.Po
+	-rm -f tests/$(DEPDIR)/test_field_injection.Po
 	-rm -f tests/$(DEPDIR)/test_header_c89-test_header_c89.Po
 	-rm -f tests/$(DEPDIR)/test_log_server.Po
 	-rm -f tests/$(DEPDIR)/test_warning_msg.Po
@@ -1537,6 +1562,7 @@ maintainer-clean: maintainer-clean-recursive
 	-rm -rf $(top_srcdir)/autom4te.cache
 	-rm -f tests/$(DEPDIR)/test_bounds.Po
 	-rm -f tests/$(DEPDIR)/test_bounds_tiny.Po
+	-rm -f tests/$(DEPDIR)/test_field_injection.Po
 	-rm -f tests/$(DEPDIR)/test_header_c89-test_header_c89.Po
 	-rm -f tests/$(DEPDIR)/test_log_server.Po
 	-rm -f tests/$(DEPDIR)/test_warning_msg.Po

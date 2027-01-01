@@ -523,7 +523,7 @@ uninstall-am: uninstall-local
 @ENABLE_PYTHON_TRUE@	rm -rf *.o *.so *.la build
 
 @ENABLE_LUA_TRUE@all-lua: luabinding.c
-@ENABLE_LUA_TRUE@	$(CC) $(LUACFLAGS) $(LUALIBFLAG) -o msclualogparser.so luabinding.c $(LUA_LIB) -lmsclogparser
+@ENABLE_LUA_TRUE@	$(CC) $(LUACFLAGS) $(CPPFLAGS) $(CFLAGS) $(LUALIBFLAG) -o msclualogparser.so luabinding.c $(LDFLAGS) $(LUA_LIB) -lmsclogparser
 
 @ENABLE_LUA_TRUE@install-exec-lua:
 @ENABLE_LUA_TRUE@	mkdir -p $(DESTDIR)$(luaexecdir)
@@ -536,7 +536,7 @@ uninstall-am: uninstall-local
 @ENABLE_LUA_TRUE@	rm -f msclualogparser.so
 
 @ENABLE_RUBY_TRUE@all-ruby: rubybinding.c
-@ENABLE_RUBY_TRUE@	$(CC) $(RUBYCFLAGS) $(RUBYLIBFLAG) -o mscrubylogparser.so rubybinding.c $(RUBY_LIBRUBYARG) -lmsclogparser
+@ENABLE_RUBY_TRUE@	$(CC) $(RUBYCFLAGS) $(CPPFLAGS) $(CFLAGS) $(RUBYLIBFLAG) -o mscrubylogparser.so rubybinding.c $(LDFLAGS) $(RUBY_LIBRUBYARG) -lmsclogparser
 
 @ENABLE_RUBY_TRUE@install-exec-ruby:
 @ENABLE_RUBY_TRUE@	mkdir -p $(DESTDIR)$(RUBY_VENDORARCHDIR)
@@ -550,8 +550,8 @@ uninstall-am: uninstall-local
 
 @ENABLE_PHP_TRUE@all-php: phpbinding.c
 
-@ENABLE_PHP_TRUE@	$(CC) -I. -I../src/ -L../src/.libs -DPHP_ATOM_INC $(PHP_INCLUDE_PATH) -DHAVE_CONFIG_H -c phpbinding.c -fPIC -DPIC -o phpbinding.o -lmsclogparser
-@ENABLE_PHP_TRUE@	$(CC) -L../src/.libs -shared -fPIC -DPIC phpbinding.o -Wl,-soname -Wl,mscphplogparser.so -o mscphplogparser.so -lmsclogparser
+@ENABLE_PHP_TRUE@	$(CC) -I. -I../src/ -L../src/.libs -DPHP_ATOM_INC $(PHP_INCLUDE_PATH) -DHAVE_CONFIG_H $(CPPFLAGS) $(CFLAGS) -c phpbinding.c -fPIC -DPIC -o phpbinding.o -lmsclogparser
+@ENABLE_PHP_TRUE@	$(CC) $(CFLAGS) -L../src/.libs $(LDFLAGS) -shared -fPIC -DPIC phpbinding.o -Wl,-soname -Wl,mscphplogparser.so -o mscphplogparser.so -lmsclogparser
 
 @ENABLE_PHP_TRUE@install-exec-php:
 @ENABLE_PHP_TRUE@	mkdir -p $(DESTDIR)$(PHP_EXT_DIR)

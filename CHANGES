@@ -1,5 +1,5 @@
-Unreleased
-----------
+v3.1.0 - 2027-01-01
+-------------------
   * INCOMPATIBLE: " ModSecurity:" counts only right after the prefix
     of the server, at the beginning of the line (it was found
     anywhere, so a text of the client in a message of the server, eg.
